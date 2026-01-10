@@ -46,21 +46,19 @@ namespace BlockedServices
 
         bool _enableBlocking;
         uint _blockingAnswerTtl;
-        bool _blockAsNxDomain;
-        List<DnsARecordData> _blockingARecords = new List<DnsARecordData>();
-        List<DnsAAAARecordData> _blockingAAAARecords = new List<DnsAAAARecordData>();
+
         DnsSOARecordData? _soaRecord;
         DnsNSRecordData? _nsRecord;
+
+        Dictionary<EndPoint, string>? _localEndPointGroupMap;
+        Dictionary<NetworkAddress, string>? _networkGroupMap;
+        Dictionary<string, Group>? _groups;
 
         Uri _servicesJsonUrl = new Uri("https://adguardteam.github.io/HostlistsRegistry/assets/services.json");
         int _updateIntervalHours;
         int _updateIntervalMinutes;
 
-        HashSet<string> _enabledServiceIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
         Dictionary<string, ServiceDefinition> _allServices = new Dictionary<string, ServiceDefinition>(StringComparer.OrdinalIgnoreCase);
-        HashSet<string> _blockedDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        Dictionary<string, Regex> _blockedRegexPatterns = new Dictionary<string, Regex>();
 
         string _servicesJsonFilePath = "";
         DateTime _servicesJsonLastUpdatedOn;
@@ -111,9 +109,9 @@ namespace BlockedServices
             return false;
         }
 
-        private bool IsDomainBlockedByRegex(string domain, out string? matchingPattern)
+        private static bool IsDomainBlockedByRegex(Dictionary<string, Regex> blockedRegexPatterns, string domain, out string? matchingPattern)
         {
-            foreach (KeyValuePair<string, Regex> pattern in _blockedRegexPatterns)
+            foreach (KeyValuePair<string, Regex> pattern in blockedRegexPatterns)
             {
                 if (pattern.Value.IsMatch(domain))
                 {
@@ -158,12 +156,12 @@ namespace BlockedServices
             return rule.ToLowerInvariant();
         }
 
-        private void BuildBlockedDomainsList()
+        private void BuildBlockedDomainsListForGroup(Group group)
         {
             HashSet<string> blockedDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             Dictionary<string, Regex> blockedRegexPatterns = new Dictionary<string, Regex>();
 
-            foreach (string serviceId in _enabledServiceIds)
+            foreach (string serviceId in group.EnabledServices)
             {
                 if (_allServices.TryGetValue(serviceId, out ServiceDefinition? service))
                 {
@@ -194,10 +192,21 @@ namespace BlockedServices
                 }
             }
 
-            _blockedDomains = blockedDomains;
-            _blockedRegexPatterns = blockedRegexPatterns;
+            group.BlockedDomains = blockedDomains;
+            group.BlockedRegexPatterns = blockedRegexPatterns;
 
-            _dnsServer?.WriteLog("Blocked Services app built blocking list: " + blockedDomains.Count + " domains, " + blockedRegexPatterns.Count + " regex patterns");
+            _dnsServer?.WriteLog("Blocked Services app built blocking list for group '" + group.Name + "': " + blockedDomains.Count + " domains, " + blockedRegexPatterns.Count + " regex patterns");
+        }
+
+        private void BuildAllGroupsBlockedDomainsList()
+        {
+            if (_groups is null)
+                return;
+
+            foreach (KeyValuePair<string, Group> group in _groups)
+            {
+                BuildBlockedDomainsListForGroup(group.Value);
+            }
         }
 
         private async Task<bool> DownloadServicesJsonAsync()
@@ -329,7 +338,7 @@ namespace BlockedServices
                     if (await DownloadServicesJsonAsync())
                     {
                         LoadServicesJson();
-                        BuildBlockedDomainsList();
+                        BuildAllGroupsBlockedDomainsList();
                     }
                 }
             }
@@ -339,11 +348,71 @@ namespace BlockedServices
             }
         }
 
+        private string? GetGroupName(DnsDatagram request, IPEndPoint remoteEP)
+        {
+            if ((request.Metadata is not null) && (request.Metadata.NameServer is not null))
+            {
+                Uri requestLocalUriEP = request.Metadata.NameServer.DoHEndPoint;
+                if (requestLocalUriEP is not null)
+                {
+                    foreach (KeyValuePair<EndPoint, string> entry in _localEndPointGroupMap!)
+                    {
+                        if (entry.Key is DomainEndPoint ep)
+                        {
+                            if (((ep.Port == 0) || (ep.Port == requestLocalUriEP.Port)) && ep.Address.Equals(requestLocalUriEP.Host, StringComparison.OrdinalIgnoreCase))
+                                return entry.Value;
+                        }
+                    }
+                }
+
+                DomainEndPoint requestLocalDomainEP = request.Metadata.NameServer.DomainEndPoint;
+                if (requestLocalDomainEP is not null)
+                {
+                    foreach (KeyValuePair<EndPoint, string> entry in _localEndPointGroupMap!)
+                    {
+                        if (entry.Key is DomainEndPoint ep)
+                        {
+                            if (((ep.Port == 0) || (ep.Port == requestLocalDomainEP.Port)) && ep.Address.Equals(requestLocalDomainEP.Address, StringComparison.OrdinalIgnoreCase))
+                                return entry.Value;
+                        }
+                    }
+                }
+
+                IPEndPoint requestLocalEP = request.Metadata.NameServer.IPEndPoint;
+                if (requestLocalEP is not null)
+                {
+                    foreach (KeyValuePair<EndPoint, string> entry in _localEndPointGroupMap!)
+                    {
+                        if (entry.Key is IPEndPoint ep)
+                        {
+                            if (((ep.Port == 0) || (ep.Port == requestLocalEP.Port)) && ep.Address.Equals(requestLocalEP.Address))
+                                return entry.Value;
+                        }
+                    }
+                }
+            }
+
+            string? groupName = null;
+            IPAddress remoteIP = remoteEP.Address;
+            NetworkAddress? network = null;
+
+            foreach (KeyValuePair<NetworkAddress, string> entry in _networkGroupMap!)
+            {
+                if (entry.Key.Contains(remoteIP) && ((network is null) || (entry.Key.PrefixLength > network.PrefixLength)))
+                {
+                    network = entry.Key;
+                    groupName = entry.Value;
+                }
+            }
+
+            return groupName;
+        }
+
         #endregion
 
         #region public
 
-        public Task InitializeAsync(IDnsServer dnsServer, string config)
+        public async Task InitializeAsync(IDnsServer dnsServer, string config)
         {
             _dnsServer = dnsServer;
 
@@ -354,39 +423,6 @@ namespace BlockedServices
 
             _enableBlocking = jsonConfig.GetPropertyValue("enableBlocking", true);
             _blockingAnswerTtl = jsonConfig.GetPropertyValue("blockingAnswerTtl", 30u);
-            _blockAsNxDomain = jsonConfig.GetPropertyValue("blockAsNxDomain", false);
-
-            if (jsonConfig.TryGetProperty("blockingAddresses", out JsonElement jsonBlockingAddresses))
-            {
-                List<DnsARecordData> aRecords = new List<DnsARecordData>();
-                List<DnsAAAARecordData> aaaaRecords = new List<DnsAAAARecordData>();
-
-                foreach (JsonElement jsonAddress in jsonBlockingAddresses.EnumerateArray())
-                {
-                    string? strAddress = jsonAddress.GetString();
-                    if (IPAddress.TryParse(strAddress, out IPAddress? address))
-                    {
-                        switch (address.AddressFamily)
-                        {
-                            case AddressFamily.InterNetwork:
-                                aRecords.Add(new DnsARecordData(address));
-                                break;
-
-                            case AddressFamily.InterNetworkV6:
-                                aaaaRecords.Add(new DnsAAAARecordData(address));
-                                break;
-                        }
-                    }
-                }
-
-                _blockingARecords = aRecords.Count > 0 ? aRecords : [new DnsARecordData(IPAddress.Parse("0.0.0.0"))];
-                _blockingAAAARecords = aaaaRecords.Count > 0 ? aaaaRecords : [new DnsAAAARecordData(IPAddress.Parse("::"))];
-            }
-            else
-            {
-                _blockingARecords = [new DnsARecordData(IPAddress.Parse("0.0.0.0"))];
-                _blockingAAAARecords = [new DnsAAAARecordData(IPAddress.Parse("::"))];
-            }
 
             _soaRecord = new DnsSOARecordData(_dnsServer.ServerDomain, _dnsServer.ResponsiblePerson.Address, 1, 14400, 3600, 604800, _blockingAnswerTtl);
             _nsRecord = new DnsNSRecordData(_dnsServer.ServerDomain);
@@ -397,12 +433,40 @@ namespace BlockedServices
             _updateIntervalHours = jsonConfig.GetPropertyValue("updateIntervalHours", 24);
             _updateIntervalMinutes = jsonConfig.GetPropertyValue("updateIntervalMinutes", 0);
 
-            _enabledServiceIds = new HashSet<string>(jsonConfig.ReadArrayAsSet("enabledServices"), StringComparer.OrdinalIgnoreCase);
+            if (jsonConfig.TryReadObjectAsMap("localEndPointGroupMap",
+                delegate (string localEP, JsonElement jsonGroup)
+                {
+                    if (!EndPointExtensions.TryParse(localEP, out EndPoint ep))
+                        throw new InvalidOperationException("Local end point group map contains an invalid end point: " + localEP);
 
-            // If services are already loaded, rebuild the blocked domains list immediately
-            if (_allServices.Count > 0)
+                    return new Tuple<EndPoint, string>(ep, jsonGroup.GetString() ?? "");
+                },
+                out Dictionary<EndPoint, string> localEndPointGroupMap))
             {
-                BuildBlockedDomainsList();
+                _localEndPointGroupMap = localEndPointGroupMap;
+            }
+            else
+            {
+                _localEndPointGroupMap = new Dictionary<EndPoint, string>();
+            }
+
+            _networkGroupMap = jsonConfig.ReadObjectAsMap("networkGroupMap", delegate (string network, JsonElement jsonGroup)
+            {
+                if (!NetworkAddress.TryParse(network, out NetworkAddress networkAddress))
+                    throw new InvalidOperationException("Network group map contains an invalid network address: " + network);
+
+                return new Tuple<NetworkAddress, string>(networkAddress, jsonGroup.GetString() ?? "");
+            });
+
+            _groups = jsonConfig.ReadArrayAsMap("groups", delegate (JsonElement jsonGroup)
+            {
+                Group group = new Group(jsonGroup);
+                return new Tuple<string, Group>(group.Name, group);
+            });
+
+            foreach (KeyValuePair<string, Group> group in _groups)
+            {
+                _dnsServer.WriteLog("Blocked Services app loaded group: " + group.Key + " with " + group.Value.EnabledServices.Count + " enabled services");
             }
 
             // Load services.json
@@ -414,14 +478,14 @@ namespace BlockedServices
                     {
                         _servicesJsonLastUpdatedOn = File.GetLastWriteTimeUtc(_servicesJsonFilePath);
                         LoadServicesJson();
-                        BuildBlockedDomainsList();
+                        BuildAllGroupsBlockedDomainsList();
                     }
                     else
                     {
                         if (await DownloadServicesJsonAsync())
                         {
                             LoadServicesJson();
-                            BuildBlockedDomainsList();
+                            BuildAllGroupsBlockedDomainsList();
                         }
                     }
 
@@ -437,7 +501,13 @@ namespace BlockedServices
                 }
             });
 
-            return Task.CompletedTask;
+            // Add missing config properties
+            if (!jsonConfig.TryGetProperty("localEndPointGroupMap", out _))
+            {
+                config = config.Replace("\"networkGroupMap\"", "\"localEndPointGroupMap\": {\r\n  },\r\n  \"networkGroupMap\"");
+
+                await File.WriteAllTextAsync(Path.Combine(dnsServer.ApplicationFolder, "dnsApp.config"), config);
+            }
         }
 
         public Task<bool> IsAllowedAsync(DnsDatagram request, IPEndPoint remoteEP)
@@ -451,6 +521,10 @@ namespace BlockedServices
             if (!_enableBlocking)
                 return Task.FromResult<DnsDatagram?>(null);
 
+            string? groupName = GetGroupName(request, remoteEP);
+            if ((groupName is null) || !_groups!.TryGetValue(groupName, out Group? group) || !group.EnableBlocking)
+                return Task.FromResult<DnsDatagram?>(null);
+
             DnsQuestionRecord question = request.Question[0];
             string domain = question.Name.ToLowerInvariant();
 
@@ -459,11 +533,11 @@ namespace BlockedServices
             string? blockedDomain = null;
             string? blockedRegex = null;
 
-            if (IsDomainBlocked(_blockedDomains, domain, out blockedDomain))
+            if (IsDomainBlocked(group.BlockedDomains, domain, out blockedDomain))
             {
                 isBlocked = true;
             }
-            else if (IsDomainBlockedByRegex(domain, out blockedRegex))
+            else if (IsDomainBlockedByRegex(group.BlockedRegexPatterns, domain, out blockedRegex))
             {
                 isBlocked = true;
             }
@@ -472,12 +546,42 @@ namespace BlockedServices
                 return Task.FromResult<DnsDatagram?>(null);
 
             // Domain is blocked - return blocking response
+            string GetBlockingReport()
+            {
+                string blockingReport = "source=blocked-services-app; group=" + group.Name;
+
+                if (blockedRegex is null)
+                    blockingReport += "; domain=" + blockedDomain;
+                else
+                    blockingReport += "; regex=" + blockedRegex;
+
+                return blockingReport;
+            }
+
+            if (group.AllowTxtBlockingReport && (question.Type == DnsResourceRecordType.TXT))
+            {
+                //return meta data
+                string blockingReport = GetBlockingReport();
+
+                DnsResourceRecord[] txtAnswer = [new DnsResourceRecord(question.Name, DnsResourceRecordType.TXT, question.Class, _blockingAnswerTtl, new DnsTXTRecordData(blockingReport))];
+
+                return Task.FromResult<DnsDatagram?>(new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.NoError, request.Question, txtAnswer));
+            }
+
+            EDnsOption[]? options = null;
+
+            if (group.AllowTxtBlockingReport && (request.EDNS is not null))
+            {
+                string blockingReport = GetBlockingReport();
+
+                options = [new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOptionData(EDnsExtendedDnsErrorCode.Blocked, blockingReport))];
+            }
+
             DnsResponseCode rcode;
             IReadOnlyList<DnsResourceRecord>? answer = null;
             IReadOnlyList<DnsResourceRecord>? authority = null;
-            EDnsOption[]? options = null;
 
-            if (_blockAsNxDomain)
+            if (group.BlockAsNxDomain)
             {
                 rcode = DnsResponseCode.NxDomain;
 
@@ -498,9 +602,9 @@ namespace BlockedServices
                 {
                     case DnsResourceRecordType.A:
                         {
-                            List<DnsResourceRecord> rrList = new List<DnsResourceRecord>(_blockingARecords.Count);
+                            List<DnsResourceRecord> rrList = new List<DnsResourceRecord>(group.ARecords.Count);
 
-                            foreach (DnsARecordData record in _blockingARecords)
+                            foreach (DnsARecordData record in group.ARecords)
                                 rrList.Add(new DnsResourceRecord(domain, DnsResourceRecordType.A, question.Class, _blockingAnswerTtl, record));
 
                             answer = rrList;
@@ -509,9 +613,9 @@ namespace BlockedServices
 
                     case DnsResourceRecordType.AAAA:
                         {
-                            List<DnsResourceRecord> rrList = new List<DnsResourceRecord>(_blockingAAAARecords.Count);
+                            List<DnsResourceRecord> rrList = new List<DnsResourceRecord>(group.AAAARecords.Count);
 
-                            foreach (DnsAAAARecordData record in _blockingAAAARecords)
+                            foreach (DnsAAAARecordData record in group.AAAARecords)
                                 rrList.Add(new DnsResourceRecord(domain, DnsResourceRecordType.AAAA, question.Class, _blockingAnswerTtl, record));
 
                             answer = rrList;
@@ -553,7 +657,7 @@ namespace BlockedServices
         #region properties
 
         public string Description
-        { get { return "Blocks domain names based on AdGuardHome blocked services. Supports enabling/disabling individual services from the AdGuard Hostlists Registry. Services are automatically updated from the registry."; } }
+        { get { return "Blocks domain names based on AdGuardHome blocked services. Supports creating groups based on client's IP address or subnet to enforce different blocked services for each group. Services are automatically updated from the AdGuard Hostlists Registry."; } }
 
         #endregion
 
@@ -566,7 +670,110 @@ namespace BlockedServices
             public List<string> Rules { get; set; } = new List<string>();
         }
 
+        class Group
+        {
+            #region variables
+
+            readonly string _name;
+            readonly bool _enableBlocking;
+            readonly bool _allowTxtBlockingReport;
+            readonly bool _blockAsNxDomain;
+
+            readonly List<DnsARecordData> _aRecords;
+            readonly List<DnsAAAARecordData> _aaaaRecords;
+
+            readonly HashSet<string> _enabledServices;
+
+            HashSet<string> _blockedDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, Regex> _blockedRegexPatterns = new Dictionary<string, Regex>();
+
+            #endregion
+
+            #region constructor
+
+            public Group(JsonElement jsonGroup)
+            {
+                _name = jsonGroup.GetProperty("name").GetString()!;
+                _enableBlocking = jsonGroup.GetPropertyValue("enableBlocking", true);
+                _allowTxtBlockingReport = jsonGroup.GetPropertyValue("allowTxtBlockingReport", true);
+                _blockAsNxDomain = jsonGroup.GetPropertyValue("blockAsNxDomain", false);
+
+                if (jsonGroup.TryGetProperty("blockingAddresses", out JsonElement jsonBlockingAddresses))
+                {
+                    List<DnsARecordData> aRecords = new List<DnsARecordData>();
+                    List<DnsAAAARecordData> aaaaRecords = new List<DnsAAAARecordData>();
+
+                    foreach (JsonElement jsonBlockingAddress in jsonBlockingAddresses.EnumerateArray())
+                    {
+                        string? strAddress = jsonBlockingAddress.GetString();
+
+                        if (IPAddress.TryParse(strAddress, out IPAddress? address))
+                        {
+                            switch (address.AddressFamily)
+                            {
+                                case AddressFamily.InterNetwork:
+                                    aRecords.Add(new DnsARecordData(address));
+                                    break;
+
+                                case AddressFamily.InterNetworkV6:
+                                    aaaaRecords.Add(new DnsAAAARecordData(address));
+                                    break;
+                            }
+                        }
+                    }
+
+                    _aRecords = aRecords.Count > 0 ? aRecords : [new DnsARecordData(IPAddress.Parse("0.0.0.0"))];
+                    _aaaaRecords = aaaaRecords.Count > 0 ? aaaaRecords : [new DnsAAAARecordData(IPAddress.Parse("::"))];
+                }
+                else
+                {
+                    _aRecords = [new DnsARecordData(IPAddress.Parse("0.0.0.0"))];
+                    _aaaaRecords = [new DnsAAAARecordData(IPAddress.Parse("::"))];
+                }
+
+                _enabledServices = new HashSet<string>(jsonGroup.ReadArrayAsSet("enabledServices"), StringComparer.OrdinalIgnoreCase);
+            }
+
+            #endregion
+
+            #region properties
+
+            public string Name
+            { get { return _name; } }
+
+            public bool EnableBlocking
+            { get { return _enableBlocking; } }
+
+            public bool AllowTxtBlockingReport
+            { get { return _allowTxtBlockingReport; } }
+
+            public bool BlockAsNxDomain
+            { get { return _blockAsNxDomain; } }
+
+            public List<DnsARecordData> ARecords
+            { get { return _aRecords; } }
+
+            public List<DnsAAAARecordData> AAAARecords
+            { get { return _aaaaRecords; } }
+
+            public HashSet<string> EnabledServices
+            { get { return _enabledServices; } }
+
+            public HashSet<string> BlockedDomains
+            {
+                get { return _blockedDomains; }
+                set { _blockedDomains = value; }
+            }
+
+            public Dictionary<string, Regex> BlockedRegexPatterns
+            {
+                get { return _blockedRegexPatterns; }
+                set { _blockedRegexPatterns = value; }
+            }
+
+            #endregion
+        }
+
         #endregion
     }
 }
-
