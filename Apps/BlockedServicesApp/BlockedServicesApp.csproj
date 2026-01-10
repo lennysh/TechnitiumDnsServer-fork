@@ -7,7 +7,7 @@
 		<IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
 		<Company>Technitium</Company>
 		<Product>Technitium DNS Server</Product>
-		<Authors>Shreyas Zare</Authors>
+		<Authors>Lenny Shirley</Authors>
 		<AssemblyName>BlockedServicesApp</AssemblyName>
 		<RootNamespace>BlockedServices</RootNamespace>
 		<PackageProjectUrl>https://technitium.com/dns/</PackageProjectUrl>
