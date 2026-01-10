@@ -247,3 +247,5 @@ ModelManifest.xml
 Other/
 
 *.zip
+
+**/Ignore_*/
